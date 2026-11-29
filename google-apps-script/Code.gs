@@ -1,39 +1,138 @@
+/**
+ * Fateh Worker Hours — Apps Script (v2, Nov 2026)
+ *
+ * SAFETY RULES this version follows:
+ *  - The script NEVER deletes or re-sorts rows in "Time Log".
+ *  - Every change to the sheet happens inside one document lock, so two
+ *    check-ins at the same moment can no longer damage each other.
+ *  - New entries are inserted at their correct place (newest on top,
+ *    one empty row between weeks).
+ */
+
 const SETTINGS = {
   WORKERS_SHEET: "Workers",
   LOG_SHEET: "Time Log",
   TIMEZONE: "America/Toronto",
 };
-const AUTO_CLOSED_BACKGROUND = "#f4cccc";
-const AUTO_CLOSED_NOTE = "Worker forgot to check out. System closed this work date at 11:59 PM.";
+const SUMMARY_EMAIL = "fatehplumelec@gmail.com";
 
-function setup() {
-  setupSheets_(SpreadsheetApp.getActiveSpreadsheet(), true);
+const COLORS = {
+  header: "#0b4ea2",
+  nameHeader: "#c62828",
+  problem: "#f4cccc", // red: missing check in / missing check out
+  warning: "#fce5cd", // orange: duplicate entry / checked in twice
+  open: "#fff2cc", // yellow: checked in right now
+  weekGap: "#e8eef7", // empty row between weeks in Time Log
+  band: "#dbe7f7", // week header rows in worker tabs
+  ok: "#d9ead3", // green status
+};
+const MANAGED_BACKGROUNDS = ["", "#ffffff", COLORS.problem, COLORS.warning, COLORS.open, COLORS.weekGap];
+
+const NOTE_PREFIX = "⚠ ";
+const OLD_SCRIPT_NOTE_MARKERS = [
+  "Worker forgot to check out. System closed this work date at 11:59 PM.",
+  "Manual entry conflict:",
+  "Invalid manual date:",
+];
+const MANUAL_ENTRY_NOTE = "Manual Entry";
+const MONTHS = { jan: 1, feb: 2, mar: 3, apr: 4, may: 5, jun: 6, jul: 7, aug: 8, sep: 9, oct: 10, nov: 11, dec: 12 };
+const MONTH_NAMES = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+const DAY_NAMES = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+
+// =====================================================================
+// Menu
+// =====================================================================
+
+function onOpen() {
+  SpreadsheetApp.getUi()
+    .createMenu("⏱ Worker Hours")
+    .addItem("➕ Add manual entry", "showManualEntryForm")
+    .addSeparator()
+    .addItem("🔄 Refresh all tabs", "refreshEverything")
+    .addItem("🎨 Re-apply Time Log design", "setupTimeLogDesign")
+    .addToUi();
 }
 
-function refreshAllWorkerSheets() {
-  const spreadsheet = SpreadsheetApp.getActiveSpreadsheet();
-  setupSheets_(spreadsheet, false);
+// Run ONCE after pasting this code: design + clean old notes + rebuild tabs.
+function setupEverything() {
+  setupTimeLogDesign();
+  refreshEverything();
+}
 
-  getWorkerNames_(spreadsheet).forEach((workerName) => {
-    rebuildWorkerSheet_(spreadsheet, workerName);
+// Kept so old menu items / buttons keep working.
+function repairWorkerTabSync() {
+  refreshEverything();
+}
+
+function refreshEverything() {
+  withLock_(() => {
+    const spreadsheet = SpreadsheetApp.getActiveSpreadsheet();
+    highlightTimeLog_(spreadsheet);
+    const log = readLog_(spreadsheet); // read once, reuse for every tab
+    getWorkerNames_(spreadsheet).forEach((name) => rebuildWorkerSheet_(spreadsheet, name, log));
   });
 }
 
-function installStableWorkerHoursFix() {
-  const spreadsheet = SpreadsheetApp.getActiveSpreadsheet();
-  setupSheets_(spreadsheet, false);
-  deleteManualAdjustmentsSheet_(spreadsheet);
-  const activeWorkerNames = getActiveWorkerNames_(spreadsheet)
-    .filter((workerName) => !isRepairProtectedSheet_(getWorkerSheetName_(workerName)));
+// =====================================================================
+// Triggers (installable). Function names kept from the old version so the
+// triggers that already exist keep working.
+// =====================================================================
 
-  activeWorkerNames.forEach((workerName) => {
-    rebuildWorkerSheet_(spreadsheet, workerName);
+function installTimeLogMasterTriggers() {
+  const spreadsheet = SpreadsheetApp.getActiveSpreadsheet();
+  ScriptApp.getProjectTriggers().forEach((trigger) => {
+    const handler = trigger.getHandlerFunction();
+    if (handler === "handleTimeLogMasterEdit" || handler === "handleTimeLogMasterChange") {
+      ScriptApp.deleteTrigger(trigger);
+    }
+  });
+  ScriptApp.newTrigger("handleTimeLogMasterEdit").forSpreadsheet(spreadsheet).onEdit().create();
+  ScriptApp.newTrigger("handleTimeLogMasterChange").forSpreadsheet(spreadsheet).onChange().create();
+}
+
+// When someone types in Time Log or Workers, refresh colours and tabs.
+function handleTimeLogMasterEdit(e) {
+  if (!e || !e.range) return;
+  const sheet = e.range.getSheet();
+  const sheetName = sheet.getName();
+  if (sheetName !== SETTINGS.LOG_SHEET && sheetName !== SETTINGS.WORKERS_SHEET) return;
+  if (sheetName === SETTINGS.LOG_SHEET) {
+    if (e.range.getLastRow() < 2) return;
+    if (e.range.getColumn() > 7) return; // only Date/Time/Action/Name/Job/Notes matter
+  }
+
+  withLock_(() => {
+    const spreadsheet = sheet.getParent();
+    highlightTimeLog_(spreadsheet);
+
+    let names = [];
+    if (sheetName === SETTINGS.LOG_SHEET && e.range.getNumRows() <= 5) {
+      const values = sheet.getRange(e.range.getRow(), 5, e.range.getNumRows(), 1).getValues();
+      values.forEach((row) => names.push(String(row[0] || "").trim()));
+      if (e.oldValue && e.range.getColumn() === 5) names.push(String(e.oldValue).trim());
+      names = names.filter(Boolean);
+    }
+    if (!names.length) names = getWorkerNames_(spreadsheet);
+    const log = readLog_(spreadsheet);
+    uniqueList_(names).forEach((name) => rebuildWorkerSheet_(spreadsheet, name, log));
   });
 }
+
+// When someone deletes rows by hand, refresh everything.
+function handleTimeLogMasterChange(e) {
+  const changeType = e && e.changeType ? String(e.changeType) : "";
+  if (changeType !== "REMOVE_ROW" && changeType !== "INSERT_ROW") return;
+  refreshEverything();
+}
+
+// =====================================================================
+// Website (doGet) — kept small and fast
+// =====================================================================
 
 function doGet(e) {
-  const callback = sanitizeCallback_(e.parameter.callback || "callback");
-  const response = handleRequest_(e.parameter);
+  const params = (e && e.parameter) || {};
+  const callback = sanitizeCallback_(params.callback || "callback");
+  const response = handleRequest_(params);
   return ContentService.createTextOutput(`${callback}(${JSON.stringify(response)});`)
     .setMimeType(ContentService.MimeType.JAVASCRIPT);
 }
@@ -47,678 +146,1060 @@ function handleRequest_(params) {
     if (action !== "CHECK_IN" && action !== "CHECK_OUT" && action !== "CHECK_STATUS") {
       return fail_("Choose check in or check out.");
     }
-
-    if (!pin) {
-      return fail_("Worker PIN is required.");
-    }
+    if (!pin) return fail_("Worker PIN is required.");
 
     const spreadsheet = SpreadsheetApp.getActiveSpreadsheet();
-    setupSheets_(spreadsheet, false, { formatLog: action !== "CHECK_STATUS" });
-
     const worker = findWorker_(spreadsheet, name, pin);
-    if (worker && worker.blocked) {
-      return fail_("Your access is blocked. Please contact the company.");
-    }
+    if (worker && worker.blocked) return fail_("Your access is blocked. Please contact the company.");
+    if (!worker) return fail_("Name or PIN is incorrect.");
 
-    if (!worker) {
-      return fail_("Name or PIN is incorrect.");
-    }
-
-    const currentStatus = getWorkerStatus_(spreadsheet, worker.name);
     if (action === "CHECK_STATUS") {
+      const status = getWorkerStatus_(spreadsheet, worker.name);
       return {
         ok: true,
         name: worker.name,
-        lastAction: currentStatus.lastAction,
-        nextAction: currentStatus.lastAction === "Check In" ? "CHECK_OUT" : "CHECK_IN",
-        message: currentStatus.lastAction === "Check In" ? "Ready to check out." : "Ready to check in.",
+        lastAction: status.lastAction,
+        nextAction: status.lastAction === "Check In" ? "CHECK_OUT" : "CHECK_IN",
+        message: status.lastAction === "Check In" ? "Ready to check out." : "Ready to check in.",
       };
     }
 
-    if (action === "CHECK_IN" && currentStatus.lastAction === "Check In") {
-      return fail_(`${worker.name} is already checked in. Please check out first.`, "CHECK_OUT");
+    const lock = LockService.getDocumentLock();
+    if (!lock.tryLock(25000)) {
+      return fail_("The sheet is busy right now. Please tap the button again.");
     }
+    try {
+      // Check status again inside the lock so double taps cannot create two entries.
+      const status = getWorkerStatus_(spreadsheet, worker.name);
+      if (action === "CHECK_IN" && status.lastAction === "Check In") {
+        return fail_(`${worker.name} is already checked in. Please check out first.`, "CHECK_OUT");
+      }
+      if (action === "CHECK_OUT" && status.lastAction !== "Check In") {
+        return fail_(`${worker.name} is not checked in. Please check in first.`, "CHECK_IN");
+      }
 
-    if (action === "CHECK_OUT" && currentStatus.lastAction !== "Check In") {
-      return fail_(`${worker.name} is not checked in. Please check in first.`, "CHECK_IN");
+      const now = new Date();
+      const dateKey = Utilities.formatDate(now, SETTINGS.TIMEZONE, "yyyy-MM-dd");
+      const time = Utilities.formatDate(now, SETTINGS.TIMEZONE, "HH:mm:ss");
+      const lat = String(params.latitude || "").trim();
+      const lng = String(params.longitude || "").trim();
+
+      insertLogEntry_(spreadsheet, {
+        timestamp: now,
+        dateKey,
+        time,
+        action: action === "CHECK_IN" ? "Check In" : "Check Out",
+        name: worker.name,
+        job: String(params.job || "").trim(),
+        notes: String(params.notes || "").trim(),
+        latitude: lat,
+        longitude: lng,
+        accuracy: String(params.accuracyMeters || "").trim(),
+        mapLink: lat && lng ? `https://www.google.com/maps?q=${lat},${lng}` : "",
+        localTime: String(params.clientLocalTime || "").trim(),
+        timezone: String(params.timezone || "").trim(),
+        device: String(params.userAgent || "").trim(),
+      });
+      SpreadsheetApp.flush();
+
+      // The entry is saved. Colours and the worker tab are a bonus; never fail the check-in for them.
+      try {
+        highlightTimeLog_(spreadsheet);
+        rebuildWorkerSheet_(spreadsheet, worker.name);
+      } catch (refreshError) {
+        console.error(refreshError);
+      }
+
+      return {
+        ok: true,
+        name: worker.name,
+        action,
+        date: Utilities.formatDate(now, SETTINGS.TIMEZONE, "EEE MMM d yyyy"),
+        time,
+        nextAction: action === "CHECK_IN" ? "CHECK_OUT" : "CHECK_IN",
+        message: "Saved.",
+      };
+    } finally {
+      lock.releaseLock();
     }
-
-    const now = new Date();
-    const displayDate = Utilities.formatDate(now, SETTINGS.TIMEZONE, "EEE MMM d yyyy");
-    const displayTime = Utilities.formatDate(now, SETTINGS.TIMEZONE, "HH:mm:ss");
-    const lat = String(params.latitude || "").trim();
-    const lng = String(params.longitude || "").trim();
-    const mapLink = lat && lng ? `https://www.google.com/maps?q=${lat},${lng}` : "";
-
-    spreadsheet.getSheetByName(SETTINGS.LOG_SHEET).appendRow([
-      now,
-      displayDate,
-      displayTime,
-      action === "CHECK_IN" ? "Check In" : "Check Out",
-      worker.name,
-      String(params.job || "").trim(),
-      String(params.notes || "").trim(),
-      lat,
-      lng,
-      String(params.accuracyMeters || "").trim(),
-      mapLink,
-      String(params.clientLocalTime || "").trim(),
-      String(params.timezone || "").trim(),
-      String(params.userAgent || "").trim(),
-    ]);
-    formatLogSheet_(spreadsheet.getSheetByName(SETTINGS.LOG_SHEET));
-    rebuildWorkerSheet_(spreadsheet, worker.name);
-
-    return {
-      ok: true,
-      name: worker.name,
-      action,
-      date: displayDate,
-      time: displayTime,
-      nextAction: action === "CHECK_IN" ? "CHECK_OUT" : "CHECK_IN",
-      message: "Saved.",
-    };
   } catch (error) {
     return fail_(error.message || "Could not save entry.");
   }
 }
 
-function setupSheets_(spreadsheet, populateWorkerSheets, options) {
-  const shouldFormatLog = !options || options.formatLog !== false;
-  let workersSheet = spreadsheet.getSheetByName(SETTINGS.WORKERS_SHEET);
-  if (!workersSheet) {
-    workersSheet = spreadsheet.insertSheet(SETTINGS.WORKERS_SHEET);
+// Latest entry of this worker by real date + time (row order does not matter).
+function getWorkerStatus_(spreadsheet, workerName) {
+  const sheet = spreadsheet.getSheetByName(SETTINGS.LOG_SHEET);
+  const cols = getLogColumns_(sheet);
+  const lastRow = sheet.getLastRow();
+  if (lastRow < 2) return { lastAction: "" };
+
+  const first = Math.min(cols.date, cols.time, cols.action, cols.name);
+  const last = Math.max(cols.date, cols.time, cols.action, cols.name);
+  const range = sheet.getRange(2, first, lastRow - 1, last - first + 1);
+  const values = range.getValues();
+  const display = range.getDisplayValues();
+  const target = normalizeName_(workerName);
+  let latest = null;
+
+  for (let i = 0; i < values.length; i += 1) {
+    if (normalizeName_(values[i][cols.name - first]) !== target) continue;
+    const dateKey = parseDateKey_(values[i][cols.date - first], display[i][cols.date - first]);
+    const time = parseTimeText_(display[i][cols.time - first]);
+    if (!dateKey || !time) continue;
+    const sortKey = `${dateKey} ${time}`;
+    if (!latest || sortKey > latest.sortKey) {
+      latest = { sortKey, dateKey, action: String(values[i][cols.action - first] || "").trim() };
+    }
   }
 
-  if (workersSheet.getLastRow() === 0) {
-    workersSheet.appendRow(["Name", "PIN", "Active"]);
-    workersSheet.appendRow(["Example Worker", "1234", "TRUE"]);
+  if (!latest) return { lastAction: "" };
+  // A check-in from an earlier day that was never closed does not block today's check-in.
+  if (latest.action === "Check In" && latest.dateKey < todayKey_()) return { lastAction: "Check Out", autoClosed: true };
+  return { lastAction: latest.action };
+}
+
+// =====================================================================
+// Inserting entries (never deletes anything)
+// =====================================================================
+
+/**
+ * Inserts one entry at its correct place: newest first, one empty row
+ * between weeks. Must be called inside the document lock.
+ */
+function insertLogEntry_(spreadsheet, entry) {
+  const sheet = spreadsheet.getSheetByName(SETTINGS.LOG_SHEET);
+  const cols = getLogColumns_(sheet);
+  const width = getLogWidth_(sheet);
+  const lastRow = sheet.getLastRow();
+  const newKey = `${entry.dateKey} ${entry.time}`;
+  const newWeek = weekStartKey_(entry.dateKey);
+
+  // Read only Date + Time to find the spot.
+  const model = [];
+  if (lastRow >= 2) {
+    const range = sheet.getRange(2, 1, lastRow - 1, width);
+    const values = range.getValues();
+    const display = range.getDisplayValues();
+    values.forEach((row, i) => {
+      const blank = display[i].every((v) => !String(v || "").trim());
+      const dateKey = parseDateKey_(row[cols.date - 1], display[i][cols.date - 1]);
+      const time = parseTimeText_(display[i][cols.time - 1]);
+      model.push({
+        row: i + 2,
+        blank,
+        data: Boolean(dateKey && time),
+        key: dateKey && time ? `${dateKey} ${time}` : "",
+        week: dateKey ? weekStartKey_(dateKey) : "",
+      });
+    });
   }
 
-  let logSheet = spreadsheet.getSheetByName(SETTINGS.LOG_SHEET);
-  if (!logSheet) {
-    logSheet = spreadsheet.insertSheet(SETTINGS.LOG_SHEET);
+  const dataRows = model.filter((m) => m.data);
+  const target = dataRows.find((m) => m.key < newKey) || null; // first older row
+  const prev = target
+    ? dataRows.filter((m) => m.row < target.row).pop() || null
+    : dataRows[dataRows.length - 1] || null;
+  const isBlankRow = (rowNumber) => {
+    const m = model[rowNumber - 2];
+    return Boolean(m && m.blank);
+  };
+
+  let insertAt;
+  let gapBefore = false;
+  let gapAfter = false;
+
+  if (!target) {
+    // Oldest entry of all: goes after the last data row.
+    insertAt = prev ? prev.row + 1 : 2;
+    gapBefore = Boolean(prev && prev.week !== newWeek);
+  } else if (prev && prev.week === newWeek) {
+    // Same week as the row above: sit right under it (above any week gap).
+    insertAt = prev.row + 1;
+    gapAfter = target.week !== newWeek && !isBlankRow(prev.row + 1);
+  } else if (target.week === newWeek) {
+    // Same week as the row below: sit right above it (under any week gap).
+    insertAt = target.row;
+    gapBefore = Boolean(prev) && !isBlankRow(target.row - 1);
+  } else {
+    // A week that has no rows yet.
+    insertAt = target.row;
+    gapAfter = true;
+    gapBefore = Boolean(prev) && !isBlankRow(target.row - 1);
   }
 
-  if (logSheet.getLastRow() === 0) {
-    logSheet.appendRow([
-      "Timestamp",
-      "Date",
-      "Time",
-      "Action",
-      "Name",
-      "Job",
-      "Notes",
-      "Latitude",
-      "Longitude",
-      "Accuracy Meters",
-      "Map Link",
-      "Worker Local Time",
-      "Worker Timezone",
-      "Device",
-    ]);
-    logSheet.setFrozenRows(1);
-  }
-  if (shouldFormatLog) {
-    formatLogSheet_(logSheet);
+  const count = 1 + (gapBefore ? 1 : 0) + (gapAfter ? 1 : 0);
+  if (insertAt <= lastRow) {
+    sheet.insertRowsBefore(insertAt, count);
+  } else if (insertAt + count - 1 > sheet.getMaxRows()) {
+    sheet.insertRowsAfter(sheet.getMaxRows(), insertAt + count - 1 - sheet.getMaxRows());
   }
 
-  if (populateWorkerSheets) {
-    refreshAllWorkerSheets();
+  const block = sheet.getRange(insertAt, 1, count, width);
+  block.clearFormat(); // new rows would otherwise copy the colour/style of the row above
+  block.clearNote();
+
+  const dataRow = insertAt + (gapBefore ? 1 : 0);
+  const rowValues = new Array(width).fill("");
+  const set = (col, value) => {
+    if (col) rowValues[col - 1] = value;
+  };
+  set(cols.timestamp, entry.timestamp || "");
+  set(cols.date, dateFromKey_(entry.dateKey));
+  set(cols.time, entry.time);
+  set(cols.action, entry.action);
+  set(cols.name, entry.name);
+  set(cols.job, entry.job || "");
+  set(cols.notes, entry.notes || "");
+  set(cols.latitude, entry.latitude || "");
+  set(cols.longitude, entry.longitude || "");
+  set(cols.accuracy, entry.accuracy || "");
+  set(cols.mapLink, entry.mapLink || "");
+  set(cols.localTime, entry.localTime || "");
+  set(cols.timezone, entry.timezone || "");
+  set(cols.device, entry.device || "");
+
+  sheet.getRange(dataRow, cols.time).setNumberFormat("@");
+  if (cols.timestamp) sheet.getRange(dataRow, cols.timestamp).setNumberFormat("M/d/yyyy HH:mm:ss");
+  sheet.getRange(dataRow, cols.date).setNumberFormat("ddd mmm d yyyy");
+  sheet.getRange(dataRow, 1, 1, width).setValues([rowValues]);
+  return dataRow;
+}
+
+// =====================================================================
+// Reading + analysing the log
+// =====================================================================
+
+function readLog_(spreadsheet) {
+  const sheet = spreadsheet.getSheetByName(SETTINGS.LOG_SHEET);
+  const cols = getLogColumns_(sheet);
+  const width = getLogWidth_(sheet);
+  const lastRow = sheet.getLastRow();
+  const entries = [];
+  if (lastRow < 2) return { sheet, cols, width, lastRow, entries, values: [], display: [] };
+
+  const range = sheet.getRange(2, 1, lastRow - 1, width);
+  const values = range.getValues();
+  const display = range.getDisplayValues();
+  values.forEach((row, i) => {
+    const name = String(row[cols.name - 1] || "").trim();
+    const action = String(row[cols.action - 1] || "").trim();
+    const dateKey = parseDateKey_(row[cols.date - 1], display[i][cols.date - 1]);
+    const time = parseTimeText_(display[i][cols.time - 1]);
+    if (!name || !dateKey || !time || (action !== "Check In" && action !== "Check Out")) return;
+    entries.push({
+      row: i + 2,
+      index: i,
+      name,
+      action,
+      dateKey,
+      time,
+      sortKey: `${dateKey} ${time}`,
+      job: cols.job ? String(row[cols.job - 1] || "").trim() : "",
+      notes: cols.notes ? String(row[cols.notes - 1] || "").trim() : "",
+      mapLink: cols.mapLink ? String(row[cols.mapLink - 1] || "").trim() : "",
+    });
+  });
+  return { sheet, cols, width, lastRow, entries, values, display };
+}
+
+/**
+ * Groups entries by worker + day and pairs Check In → Check Out.
+ * Each entry gets entry.problem: "NO_IN", "NO_OUT", "DUPLICATE", "DOUBLE_IN", "OPEN" or "".
+ * Returns { days: { "<worker>|<date>": day } }.
+ */
+function analyse_(entries) {
+  const today = todayKey_();
+  const groups = {};
+  entries.forEach((entry) => {
+    entry.problem = "";
+    const key = `${normalizeName_(entry.name)}|${entry.dateKey}`;
+    if (!groups[key]) groups[key] = [];
+    groups[key].push(entry);
+  });
+
+  const days = {};
+  Object.keys(groups).forEach((key) => {
+    const list = groups[key].slice().sort((a, b) => (a.sortKey < b.sortKey ? -1 : a.sortKey > b.sortKey ? 1 : a.row - b.row));
+    let open = null;
+    let lastOut = null;
+    const pairs = [];
+
+    list.forEach((entry) => {
+      if (entry.action === "Check In") {
+        if (open) {
+          entry.problem = open.time === entry.time ? "DUPLICATE" : "DOUBLE_IN";
+          return;
+        }
+        open = entry;
+        return;
+      }
+      // Check Out
+      if (open) {
+        pairs.push({ start: open, end: entry });
+        open = null;
+        lastOut = entry;
+      } else if (lastOut && lastOut.time === entry.time) {
+        entry.problem = "DUPLICATE";
+      } else {
+        entry.problem = "NO_IN";
+      }
+    });
+    if (open) open.problem = list[0].dateKey < today ? "NO_OUT" : "OPEN";
+
+    let minutes = 0;
+    pairs.forEach((pair) => {
+      minutes += Math.max(0, minutesOf_(pair.end.time) - minutesOf_(pair.start.time));
+    });
+    const workHours = round2_(minutes / 60);
+    const breakHours = workHours > 5 ? 0.5 : 0;
+    const payable = round2_(Math.max(workHours - breakHours, 0));
+
+    const problems = list.map((entry) => entry.problem);
+    let status = "✅ Complete";
+    let statusColor = COLORS.ok;
+    if (problems.indexOf("NO_IN") !== -1) {
+      status = "❌ Missing Check In";
+      statusColor = COLORS.problem;
+    } else if (problems.indexOf("NO_OUT") !== -1) {
+      status = "❌ Missing Check Out";
+      statusColor = COLORS.problem;
+    } else if (problems.indexOf("DUPLICATE") !== -1) {
+      status = "⚠️ Duplicate entry";
+      statusColor = COLORS.warning;
+    } else if (problems.indexOf("DOUBLE_IN") !== -1) {
+      status = "⚠️ Checked in twice";
+      statusColor = COLORS.warning;
+    } else if (problems.indexOf("OPEN") !== -1) {
+      status = "🟢 Working now";
+      statusColor = COLORS.open;
+    }
+
+    const ins = list.filter((entry) => entry.action === "Check In" && entry.problem !== "DUPLICATE");
+    const outs = list.filter((entry) => entry.action === "Check Out" && entry.problem !== "DUPLICATE");
+    days[key] = {
+      name: list[0].name,
+      dateKey: list[0].dateKey,
+      firstIn: ins.length ? ins[0].time : "",
+      lastOut: outs.length ? outs[outs.length - 1].time : "",
+      workHours: pairs.length ? workHours : "",
+      breakHours: pairs.length && breakHours ? breakHours : "",
+      payable: pairs.length ? payable : "",
+      status,
+      statusColor,
+      hasProblem: statusColor === COLORS.problem || statusColor === COLORS.warning,
+      jobs: uniqueList_(list.map((entry) => entry.job).filter(Boolean)).join("; "),
+      notes: uniqueList_(list.map((entry) => entry.notes).filter((n) => n && n !== MANUAL_ENTRY_NOTE)).join("; "),
+    };
+  });
+  return { days };
+}
+
+const PROBLEM_TEXT = {
+  NO_IN: "Check Out without a Check In — add the Check In time (⏱ Worker Hours → Add manual entry).",
+  NO_OUT: "Check In without a Check Out — add the Check Out time (⏱ Worker Hours → Add manual entry).",
+  DUPLICATE: "Same entry twice — you can delete this row.",
+  DOUBLE_IN: "Checked in again without checking out first.",
+  OPEN: "",
+};
+
+// =====================================================================
+// Time Log colours + notes (one read, one write — fast)
+// =====================================================================
+
+function highlightTimeLog_(spreadsheet) {
+  const log = readLog_(spreadsheet);
+  if (log.lastRow < 2) return;
+  analyse_(log.entries);
+
+  const sheet = log.sheet;
+  const rowCount = log.lastRow - 1;
+  const range = sheet.getRange(2, 1, rowCount, log.width);
+  const backgrounds = range.getBackgrounds();
+  const actionNotesRange = sheet.getRange(2, log.cols.action, rowCount, 1);
+  const actionNotes = actionNotesRange.getNotes();
+
+  const problemByRow = {};
+  log.entries.forEach((entry) => {
+    problemByRow[entry.index] = entry.problem;
+  });
+
+  const newBackgrounds = backgrounds.map((rowColors, i) => {
+    const isBlank = log.display[i].every((v) => !String(v || "").trim());
+    const problem = problemByRow[i] || "";
+    let color = null;
+    if (isBlank) color = COLORS.weekGap;
+    else if (problem === "NO_IN" || problem === "NO_OUT") color = COLORS.problem;
+    else if (problem === "DUPLICATE" || problem === "DOUBLE_IN") color = COLORS.warning;
+    else if (problem === "OPEN") color = COLORS.open;
+
+    return rowColors.map((current) => {
+      const lower = String(current || "").toLowerCase();
+      const managed = MANAGED_BACKGROUNDS.indexOf(lower) !== -1;
+      if (color) return color;
+      return managed ? null : current; // keep colours you set yourself
+    });
+  });
+
+  let notesChanged = false;
+  const newActionNotes = actionNotes.map((row, i) => {
+    const cleaned = cleanNote_(row[0]);
+    const problemText = PROBLEM_TEXT[problemByRow[i] || ""] || "";
+    const note = problemText ? (cleaned ? `${cleaned}\n${NOTE_PREFIX}${problemText}` : `${NOTE_PREFIX}${problemText}`) : cleaned;
+    if (note !== row[0]) notesChanged = true;
+    return [note];
+  });
+
+  range.setBackgrounds(newBackgrounds);
+  if (notesChanged) actionNotesRange.setNotes(newActionNotes);
+
+  // Old script left marker notes in the Notes column too — remove them once.
+  if (log.cols.notes) {
+    const notesRange = sheet.getRange(2, log.cols.notes, rowCount, 1);
+    const notes = notesRange.getNotes();
+    let changed = false;
+    const cleaned = notes.map((row) => {
+      const c = cleanNote_(row[0]);
+      if (c !== row[0]) changed = true;
+      return [c];
+    });
+    if (changed) notesRange.setNotes(cleaned);
   }
 }
 
-function rebuildWorkerSheet_(spreadsheet, workerName) {
+function cleanNote_(note) {
+  return String(note || "")
+    .split("\n")
+    .filter((line) => {
+      const text = String(line || "");
+      if (text.indexOf(NOTE_PREFIX) === 0) return false;
+      return !OLD_SCRIPT_NOTE_MARKERS.some((marker) => text.indexOf(marker) !== -1);
+    })
+    .join("\n")
+    .trim();
+}
+
+// =====================================================================
+// Time Log design (run from the menu; safe to run again)
+// =====================================================================
+
+function setupTimeLogDesign() {
+  withLock_(() => {
+    const spreadsheet = SpreadsheetApp.getActiveSpreadsheet();
+    const sheet = spreadsheet.getSheetByName(SETTINGS.LOG_SHEET);
+    const cols = getLogColumns_(sheet);
+    const width = getLogWidth_(sheet);
+
+    sheet.setFrozenRows(1);
+    sheet.setRowHeight(1, 34);
+    const header = sheet.getRange(1, 1, 1, width);
+    header
+      .setBackground(COLORS.header)
+      .setFontColor("#ffffff")
+      .setFontWeight("bold")
+      .setVerticalAlignment("middle")
+      .setHorizontalAlignment("center")
+      .setWrap(true);
+
+    // Red "Name" header with a how-to note.
+    const nameHeader = sheet.getRange(1, cols.name);
+    nameHeader.setValue("Name 🔍").setBackground(COLORS.nameHeader);
+    nameHeader.setNote(
+      "🔍 Sirf ek worker dekhna hai?\n" +
+        "Upar menu: Data → Filter views → worker ka naam chuno.\n" +
+        "Wapas sab dekhne ke liye: filter view band karo (upar right ✕)."
+    );
+    // getLogColumns_ looks for "Name" — it also accepts "Name 🔍".
+
+    const widths = { 1: 140, [cols.date]: 115, [cols.time]: 75, [cols.action]: 90, [cols.name]: 125, [cols.notes]: 240 };
+    if (cols.mapLink) widths[cols.mapLink] = 150;
+    Object.keys(widths).forEach((col) => {
+      if (Number(col)) sheet.setColumnWidth(Number(col), widths[col]);
+    });
+
+    // Green "Check In" / orange "Check Out" text.
+    const actionColumn = sheet.getRange(1, cols.action, sheet.getMaxRows(), 1);
+    const otherRules = sheet.getConditionalFormatRules().filter((rule) => {
+      const ranges = rule.getRanges();
+      return !(ranges.length === 1 && ranges[0].getColumn() === cols.action && ranges[0].getNumColumns() === 1);
+    });
+    otherRules.push(
+      SpreadsheetApp.newConditionalFormatRule().whenTextEqualTo("Check In").setFontColor("#137333").setBold(true).setRanges([actionColumn]).build(),
+      SpreadsheetApp.newConditionalFormatRule().whenTextEqualTo("Check Out").setFontColor("#b45309").setBold(true).setRanges([actionColumn]).build()
+    );
+    sheet.setConditionalFormatRules(otherRules);
+
+    // Technical columns into collapsible groups (data stays, just folded away).
+    groupAndCollapseColumns_(sheet, [cols.latitude, cols.longitude, cols.accuracy]);
+    const tech = [cols.localTime, cols.timezone, cols.device];
+    for (let c = cols.device + 1; c <= width; c += 1) tech.push(c); // Source ID, Column 1-8
+    groupAndCollapseColumns_(sheet, tech);
+
+    // Dropdowns that help when typing by hand.
+    const body = sheet.getMaxRows() - 1;
+    sheet.getRange(2, cols.action, body, 1).setDataValidation(
+      SpreadsheetApp.newDataValidation().requireValueInList(["Check In", "Check Out"], true).setAllowInvalid(false).build()
+    );
+    const workers = spreadsheet.getSheetByName(SETTINGS.WORKERS_SHEET);
+    sheet.getRange(2, cols.name, body, 1).setDataValidation(
+      SpreadsheetApp.newDataValidation().requireValueInRange(workers.getRange("A2:A"), true).setAllowInvalid(false).build()
+    );
+    sheet.getRange(2, cols.date, body, 1).setNumberFormat("ddd mmm d yyyy");
+
+    highlightTimeLog_(spreadsheet);
+  });
+}
+
+function groupAndCollapseColumns_(sheet, columns) {
+  const list = columns.filter(Boolean).sort((a, b) => a - b);
+  if (!list.length) return;
+  const start = list[0];
+  const end = list[list.length - 1];
+  const range = sheet.getRange(1, start, 1, end - start + 1);
+  sheet.showColumns(start, end - start + 1);
+  if (sheet.getColumnGroupDepth(start) === 0) {
+    range.shiftColumnGroupDepth(1);
+  }
+  const group = sheet.getColumnGroup(start, 1);
+  if (group) group.collapse();
+}
+
+// =====================================================================
+// Worker tabs: Daily Summary (left) + Time Entries (right)
+// =====================================================================
+
+const SUMMARY_HEADERS = ["Date", "First In", "Last Out", "Work Hrs", "Break", "Payable Hrs", "Pay Rate", "Pay Amount", "Status", "Jobs", "Notes"];
+const ENTRY_HEADERS = ["Date", "Time", "Action", "Job", "Notes", "Map", "Check"];
+const SUMMARY_COL = 1; // A..K
+const ENTRY_COL = 13; // M..S  (L is an empty spacer)
+
+function rebuildWorkerSheet_(spreadsheet, workerName, cachedLog) {
   const sheetName = getWorkerSheetName_(workerName);
   let sheet = spreadsheet.getSheetByName(sheetName);
-  if (!sheet) {
-    sheet = spreadsheet.insertSheet(sheetName);
+  if (!sheet) sheet = spreadsheet.insertSheet(sheetName);
+
+  const saved = captureWorkerAnnotations_(sheet);
+  const log = cachedLog || readLog_(spreadsheet);
+  const { days } = analyse_(log.entries);
+  const target = normalizeName_(workerName);
+  const entries = log.entries
+    .filter((entry) => normalizeName_(entry.name) === target)
+    .sort((a, b) => (a.sortKey < b.sortKey ? 1 : a.sortKey > b.sortKey ? -1 : 0));
+  const dayList = Object.keys(days)
+    .filter((key) => key.split("|")[0] === target)
+    .map((key) => days[key])
+    .sort((a, b) => (a.dateKey < b.dateKey ? 1 : -1));
+
+  // ---- Daily Summary rows (with a header row for every week) ----
+  const summary = [];
+  const summaryKinds = []; // "band" | "day"
+  const summaryColors = [];
+  const bandRowsForDays = []; // [bandIndex, firstDayIndex, lastDayIndex]
+  let currentWeek = "";
+  dayList.forEach((day) => {
+    const week = weekStartKey_(day.dateKey);
+    if (week !== currentWeek) {
+      currentWeek = week;
+      const weekDays = dayList.filter((d) => weekStartKey_(d.dateKey) === week);
+      const total = round2_(weekDays.reduce((sum, d) => sum + (Number(d.payable) || 0), 0));
+      const worked = round2_(weekDays.reduce((sum, d) => sum + (Number(d.workHours) || 0), 0));
+      const issues = weekDays.filter((d) => d.hasProblem).length;
+      bandRowsForDays.push([summary.length, summary.length + 1, summary.length + weekDays.length]);
+      summary.push([
+        `📅 Week of ${weekLabel_(week)}`, "", "", worked, "", total, "", "",
+        issues ? `⚠️ ${issues} day${issues > 1 ? "s" : ""} to fix` : "Week total", "", "",
+      ]);
+      summaryKinds.push("band");
+      summaryColors.push(null);
+    }
+    const note = saved[day.dateKey] || {};
+    summary.push([
+      displayDate_(day.dateKey),
+      day.firstIn ? displayTime_(day.firstIn) : "",
+      day.lastOut ? displayTime_(day.lastOut) : "",
+      day.workHours,
+      day.breakHours,
+      day.payable,
+      note.payRate !== undefined ? note.payRate : "",
+      "",
+      day.status,
+      day.jobs,
+      note.notes || day.notes || "",
+    ]);
+    summaryKinds.push("day");
+    summaryColors.push(day.statusColor);
+  });
+
+  // ---- Time Entries rows (also grouped by week) ----
+  const entryRows = [];
+  const entryKinds = [];
+  const entryProblems = [];
+  currentWeek = "";
+  entries.forEach((entry) => {
+    const week = weekStartKey_(entry.dateKey);
+    if (week !== currentWeek) {
+      currentWeek = week;
+      entryRows.push([`📅 Week of ${weekLabel_(week)}`, "", "", "", "", "", ""]);
+      entryKinds.push("band");
+      entryProblems.push("");
+    }
+    const check = {
+      NO_IN: "❌ No Check In",
+      NO_OUT: "❌ No Check Out",
+      DUPLICATE: "⚠️ Duplicate",
+      DOUBLE_IN: "⚠️ Checked in twice",
+      OPEN: "🟢 Working now",
+    }[entry.problem] || "";
+    entryRows.push([
+      displayDate_(entry.dateKey),
+      displayTime_(entry.time),
+      entry.action,
+      entry.job,
+      entry.notes,
+      entry.mapLink ? `=HYPERLINK("${entry.mapLink.replace(/"/g, "")}","📍 Map")` : "",
+      check,
+    ]);
+    entryKinds.push("entry");
+    entryProblems.push(entry.problem);
+  });
+
+  // ---- Write everything in a few batch calls ----
+  sheet.clear(); // values + formats on this generated tab only
+  sheet.clearNotes();
+  sheet.setConditionalFormatRules([]);
+  const maxNeeded = Math.max(summary.length, entryRows.length) + 2;
+  if (sheet.getMaxRows() < maxNeeded) sheet.insertRowsAfter(sheet.getMaxRows(), maxNeeded - sheet.getMaxRows());
+  if (sheet.getMaxColumns() < ENTRY_COL + ENTRY_HEADERS.length - 1) {
+    sheet.insertColumnsAfter(sheet.getMaxColumns(), ENTRY_COL + ENTRY_HEADERS.length - 1 - sheet.getMaxColumns());
   }
 
-  const annotations = captureWorkerAnnotations_(sheet, workerName);
-  const logRange = spreadsheet.getSheetByName(SETTINGS.LOG_SHEET).getDataRange();
-  const logValues = logRange.getValues();
-  const logDisplayValues = logRange.getDisplayValues();
-  const entries = [];
-  const days = {};
-  const targetName = normalizeName_(workerName);
+  sheet.getRange(1, SUMMARY_COL).setValue(`👷 ${workerName} — Daily Summary`);
+  sheet.getRange(1, ENTRY_COL).setValue("🕘 Time Entries");
+  sheet.getRange(1, SUMMARY_COL, 1, ENTRY_COL + ENTRY_HEADERS.length - 1).setFontSize(13).setFontWeight("bold").setFontColor(COLORS.header);
+  sheet.getRange(2, SUMMARY_COL, 1, SUMMARY_HEADERS.length).setValues([SUMMARY_HEADERS]);
+  sheet.getRange(2, ENTRY_COL, 1, ENTRY_HEADERS.length).setValues([ENTRY_HEADERS]);
+  [sheet.getRange(2, SUMMARY_COL, 1, SUMMARY_HEADERS.length), sheet.getRange(2, ENTRY_COL, 1, ENTRY_HEADERS.length)].forEach((range) => {
+    range.setBackground(COLORS.header).setFontColor("#ffffff").setFontWeight("bold").setHorizontalAlignment("center");
+  });
 
-  for (let row = 1; row < logValues.length; row += 1) {
-    const date = String(logDisplayValues[row][1] || "").trim();
-    const time = String(logDisplayValues[row][2] || "").trim();
-    const action = String(logValues[row][3] || "").trim();
-    const name = String(logValues[row][4] || "").trim();
-    const job = String(logValues[row][5] || "").trim();
-    const notes = String(logValues[row][6] || "").trim();
-    const lat = String(logValues[row][7] || "").trim();
-    const lng = String(logValues[row][8] || "").trim();
-    const accuracy = String(logValues[row][9] || "").trim();
-    const mapLink = String(logValues[row][10] || "").trim();
-
-    if (normalizeName_(name) !== targetName) {
-      continue;
-    }
-
-    entries.push([date, time, action, job, notes, lat, lng, accuracy, mapLink]);
-
-    const eventTime = parseLogDateTime_(date, time);
-    if (!eventTime) {
-      continue;
-    }
-
-    const dateKey = Utilities.formatDate(eventTime, SETTINGS.TIMEZONE, "yyyy-MM-dd");
-    if (!days[dateKey]) {
-      days[dateKey] = {
-        displayDate: date,
-        events: [],
-        jobs: [],
-        notes: [],
-      };
-    }
-
-    days[dateKey].events.push({ timestamp: eventTime, action });
-    if (job) days[dateKey].jobs.push(job);
-    if (notes) days[dateKey].notes.push(notes);
-  }
-
-  const summaryRows = Object.keys(days)
-    .sort()
-    .map((dateKey) => {
-      const day = days[dateKey];
-      const date = day.displayDate;
-      day.events.sort((a, b) => a.timestamp.getTime() - b.timestamp.getTime());
-
-      let openCheckIn = null;
-      let firstCheckIn = null;
-      let lastCheckOut = null;
-      let totalMs = 0;
-      let autoClosed = false;
-
-      day.events.forEach((event) => {
-        if (event.action === "Check In") {
-          if (!openCheckIn) {
-            openCheckIn = event.timestamp;
-            if (!firstCheckIn) firstCheckIn = event.timestamp;
-          }
-        }
-
-        if (event.action === "Check Out") {
-          lastCheckOut = event.timestamp;
-          if (openCheckIn && event.timestamp > openCheckIn) {
-            totalMs += event.timestamp.getTime() - openCheckIn.getTime();
-            openCheckIn = null;
-          }
-        }
-      });
-
-      if (openCheckIn && shouldAutoCloseWorkDate_(dateKey)) {
-        totalMs += getWorkDateEnd_(dateKey).getTime() - openCheckIn.getTime();
-        lastCheckOut = getWorkDateEnd_(dateKey);
-        openCheckIn = null;
-        autoClosed = true;
-      }
-
-      const annotation = annotations.summaryValues[getSummaryAnnotationKey_(workerName, dateKey)] || {};
-      const workHours = totalMs ? Math.round((totalMs / 36e5) * 100) / 100 : "";
-      const breakHours = calculateBreakHours_(workHours);
-      const payableHours = workHours ? Math.max(Math.round((workHours - breakHours) * 100) / 100, 0) : "";
-      const status = autoClosed ? "Auto Closed" : (openCheckIn ? "Checked In" : "Complete");
-
-      return [
-        date,
-        firstCheckIn ? Utilities.formatDate(firstCheckIn, SETTINGS.TIMEZONE, "h:mm a") : "",
-        lastCheckOut ? Utilities.formatDate(lastCheckOut, SETTINGS.TIMEZONE, "h:mm a") : "",
-        workHours,
-        breakHours || "",
-        payableHours,
-        annotation.payRate || "",
-        "",
-        status,
-        uniqueText_(day.jobs),
-        annotation.notes || "",
-      ];
+  if (summary.length) {
+    const range = sheet.getRange(3, SUMMARY_COL, summary.length, SUMMARY_HEADERS.length);
+    range.setValues(summary);
+    // Pay Amount formulas: day = Payable × Rate, week = sum of its days.
+    const formulas = summary.map((row, i) => {
+      const r = i + 3;
+      if (summaryKinds[i] === "day") return [`=IF(G${r}<>"",F${r}*G${r},"")`];
+      const band = bandRowsForDays.find((b) => b[0] === i);
+      return [band ? `=IF(SUM(H${band[1] + 3}:H${band[2] + 3})>0,SUM(H${band[1] + 3}:H${band[2] + 3}),"")` : ""];
     });
+    sheet.getRange(3, SUMMARY_COL + 7, summary.length, 1).setFormulas(formulas);
 
-  clearRebuiltSheet_(sheet);
-  writeWorkerHeaders_(sheet);
-
-  const entryRows = addWeeklyGapRows_(entries, 0, 9);
-  const summaryRowsWithGaps = addWeeklyGapRows_(summaryRows, 0, 11);
+    const backgrounds = summary.map((row, i) =>
+      row.map((cell, c) => {
+        if (summaryKinds[i] === "band") return COLORS.band;
+        if (c === 8) return summaryColors[i];
+        return summaryColors[i] === COLORS.problem ? COLORS.problem : null;
+      })
+    );
+    range.setBackgrounds(backgrounds);
+    range.setFontWeights(summary.map((row, i) => row.map((cell, c) => (summaryKinds[i] === "band" || c === 5 ? "bold" : "normal"))));
+    range.setFontColors(summary.map((row, i) => row.map(() => (summaryKinds[i] === "band" ? COLORS.header : "#202124"))));
+    sheet.getRange(3, SUMMARY_COL + 3, summary.length, 3).setNumberFormat("0.00");
+    sheet.getRange(3, SUMMARY_COL + 6, summary.length, 2).setNumberFormat("$#,##0.00");
+  }
 
   if (entryRows.length) {
-    sheet.getRange(3, 1, entryRows.length, entryRows[0].length).setValues(entryRows);
+    const range = sheet.getRange(3, ENTRY_COL, entryRows.length, ENTRY_HEADERS.length);
+    range.setValues(entryRows.map((row) => row.map((cell) => (String(cell).indexOf("=HYPERLINK") === 0 ? "" : cell))));
+    const linkFormulas = entryRows.map((row) => [String(row[5]).indexOf("=HYPERLINK") === 0 ? row[5] : ""]);
+    sheet.getRange(3, ENTRY_COL + 5, entryRows.length, 1).setFormulas(linkFormulas);
+    const backgrounds = entryRows.map((row, i) =>
+      row.map(() => {
+        if (entryKinds[i] === "band") return COLORS.band;
+        const p = entryProblems[i];
+        if (p === "NO_IN" || p === "NO_OUT") return COLORS.problem;
+        if (p === "DUPLICATE" || p === "DOUBLE_IN") return COLORS.warning;
+        if (p === "OPEN") return COLORS.open;
+        return null;
+      })
+    );
+    range.setBackgrounds(backgrounds);
+    range.setFontWeights(entryRows.map((row, i) => row.map((cell, c) => (entryKinds[i] === "band" || c === 2 ? "bold" : "normal"))));
+    range.setFontColors(
+      entryRows.map((row, i) =>
+        row.map((cell, c) => {
+          if (entryKinds[i] === "band") return COLORS.header;
+          if (c === 2) return cell === "Check In" ? "#137333" : "#b45309";
+          return "#202124";
+        })
+      )
+    );
   }
 
-  if (summaryRowsWithGaps.length) {
-    sheet.getRange(3, 11, summaryRowsWithGaps.length, summaryRowsWithGaps[0].length).setValues(summaryRowsWithGaps);
-    const payAmountFormulas = summaryRowsWithGaps.map((row, index) => {
-      const rowNumber = index + 3;
-      return [`=IF(Q${rowNumber}<>"",P${rowNumber}*Q${rowNumber},"")`];
-    });
-    sheet.getRange(3, 18, payAmountFormulas.length, 1).setFormulas(payAmountFormulas);
-  }
-
-  applyWorkerAnnotations_(sheet, workerName, annotations);
-  applyAutoClosedFormatting_(sheet);
+  const widths = [115, 75, 75, 70, 55, 85, 70, 90, 150, 140, 220, 24, 115, 75, 85, 120, 200, 70, 130];
+  widths.forEach((w, i) => sheet.setColumnWidth(i + 1, w));
   sheet.setFrozenRows(2);
-  formatWorkerSheet_(sheet);
-  sheet.autoResizeColumns(1, 22);
 }
 
-function clearRebuiltSheet_(sheet) {
-  const lastRow = Math.max(sheet.getLastRow(), 3);
-  sheet.getRange(1, 1, lastRow, 22).clearContent();
-
-  if (lastRow > 2) {
-    const bodyRange = sheet.getRange(3, 1, lastRow - 2, 22);
-    bodyRange.clearFormat();
-    bodyRange.clearNote();
-  }
-}
-
-function formatLogSheet_(sheet) {
-  removeBlankLogRows_(sheet);
-  const lastRow = Math.max(sheet.getLastRow(), 2);
-  sheet.getRange("B:C").setNumberFormat("@");
-  sheet.getRange(2, 1, lastRow - 1, 1).setNumberFormat("M/d/yyyy HH:mm:ss");
-  insertLogWeeklyGapRows_(sheet);
-  clearAutoClosedLogFormatting_(sheet);
-  applyLogAutoClosedFormatting_(sheet);
-}
-
-function removeBlankLogRows_(sheet) {
-  for (let row = sheet.getLastRow(); row >= 2; row -= 1) {
-    const values = sheet.getRange(row, 1, 1, 14).getDisplayValues()[0];
-    if (values.every((value) => !String(value || "").trim())) {
-      sheet.deleteRow(row);
-    }
-  }
-}
-
-function insertLogWeeklyGapRows_(sheet) {
-  for (let row = sheet.getLastRow() - 1; row >= 2; row -= 1) {
-    const date = parseDisplayDate_(sheet.getRange(row, 2).getDisplayValue());
-    const nextDate = parseDisplayDate_(sheet.getRange(row + 1, 2).getDisplayValue());
-    if (date && nextDate && getMondayWeekStart_(nextDate) > getMondayWeekStart_(date)) {
-      sheet.insertRowsAfter(row, 1);
-    }
-  }
-}
-
-function applyLogAutoClosedFormatting_(sheet) {
+// Keeps Pay Rate and your own Notes per date when the tab is rebuilt.
+// Works with the old layout (summary in K..U) and the new one (A..K).
+function captureWorkerAnnotations_(sheet) {
+  const saved = {};
   const lastRow = sheet.getLastRow();
-  if (lastRow < 2) return;
+  const lastCol = Math.min(sheet.getLastColumn(), 26);
+  if (lastRow < 3 || lastCol < 2) return saved;
 
-  const range = sheet.getRange(2, 1, lastRow - 1, 14);
+  const headers = sheet.getRange(2, 1, 1, lastCol).getDisplayValues()[0].map((h) => String(h || "").trim());
+  let firstIn = headers.indexOf("First Check In");
+  if (firstIn === -1) firstIn = headers.indexOf("First In");
+  if (firstIn < 1) return saved;
+  const dateIdx = firstIn - 1;
+  const payIdx = headers.indexOf("Pay Rate");
+  const statusIdx = headers.indexOf("Status");
+  let notesIdx = -1;
+  for (let i = statusIdx + 1; i < headers.length && statusIdx !== -1; i += 1) {
+    if (headers[i] === "Notes" || headers[i] === "Pay Notes") {
+      notesIdx = i;
+      break;
+    }
+  }
+
+  const range = sheet.getRange(3, 1, lastRow - 2, lastCol);
   const values = range.getValues();
-  const backgrounds = range.getBackgrounds();
-  const openRows = {};
-
-  values.forEach((row, index) => {
-    const rowNumber = index + 2;
-    const timestamp = row[0];
-    const workDate = getIsoDateFromDisplayDate_(row[1]);
-    const action = String(row[3] || "").trim();
-    const workerName = String(row[4] || "").trim();
-    if (!workerName || !workDate) return;
-
-    const key = `${normalizeName_(workerName)}|${workDate}`;
-    if (action === "Check In" && !openRows[key]) {
-      openRows[key] = { rowNumber, workDate, backgrounds: backgrounds[index] };
-    }
-
-    if (action === "Check Out" && openRows[key]) {
-      delete openRows[key];
-    }
+  const display = range.getDisplayValues();
+  values.forEach((row, i) => {
+    const text = String(display[i][dateIdx] || "");
+    if (!text || text.indexOf("📅") === 0) return;
+    const dateKey = parseDateKey_(row[dateIdx], text);
+    if (!dateKey) return;
+    const payRate = payIdx === -1 ? "" : row[payIdx];
+    const notes = notesIdx === -1 ? "" : String(row[notesIdx] || "").trim();
+    if (payRate !== "" || notes) saved[dateKey] = { payRate, notes };
   });
+  return saved;
+}
 
-  Object.keys(openRows).forEach((key) => {
-    const open = openRows[key];
-    if (!shouldAutoCloseWorkDate_(open.workDate) || !isPlainLogRowBackground_(open.backgrounds)) return;
+// =====================================================================
+// Easy manual entry: menu → form
+// =====================================================================
 
-    sheet.getRange(open.rowNumber, 1, 1, 14).setBackground(AUTO_CLOSED_BACKGROUND);
-    const actionCell = sheet.getRange(open.rowNumber, 4);
-    if (!actionCell.getNote()) {
-      actionCell.setNote(AUTO_CLOSED_NOTE);
-    }
+function showManualEntryForm() {
+  const spreadsheet = SpreadsheetApp.getActiveSpreadsheet();
+  const workers = getActiveWorkerNames_(spreadsheet);
+  const options = workers.map((name) => `<option value="${escapeHtml_(name)}">${escapeHtml_(name)}</option>`).join("");
+  const today = todayKey_();
+  const html = `
+<style>
+  body { font-family: Arial, sans-serif; font-size: 14px; margin: 4px; }
+  label { display: block; margin-top: 10px; font-weight: bold; }
+  input, select { width: 100%; padding: 6px; margin-top: 4px; box-sizing: border-box; font-size: 14px; }
+  .hint { color: #666; font-size: 12px; margin-top: 2px; }
+  button { margin-top: 16px; width: 100%; padding: 10px; font-size: 15px; background: #0b4ea2; color: #fff; border: 0; border-radius: 4px; cursor: pointer; }
+  button:disabled { background: #999; }
+  #msg { margin-top: 10px; font-weight: bold; }
+</style>
+<label>Worker</label>
+<select id="name">${options}</select>
+<label>Date</label>
+<input type="date" id="date" value="${today}">
+<label>Check In time</label>
+<input type="time" id="checkIn">
+<div class="hint">Khali chhodo agar worker ne app se Check In kiya tha.</div>
+<label>Check Out time</label>
+<input type="time" id="checkOut">
+<div class="hint">Khali chhodo agar worker ne app se Check Out kiya tha.</div>
+<label>Note (optional)</label>
+<input type="text" id="note" placeholder="e.g. forgot to check out">
+<button id="save" onclick="save()">Save entry</button>
+<div id="msg"></div>
+<script>
+  function save() {
+    var btn = document.getElementById('save');
+    var msg = document.getElementById('msg');
+    btn.disabled = true;
+    msg.style.color = '#333';
+    msg.textContent = 'Saving... please wait';
+    google.script.run
+      .withSuccessHandler(function (text) { msg.style.color = 'green'; msg.textContent = text; btn.disabled = false;
+        document.getElementById('checkIn').value = ''; document.getElementById('checkOut').value = ''; document.getElementById('note').value = ''; })
+      .withFailureHandler(function (err) { msg.style.color = 'red'; msg.textContent = err.message; btn.disabled = false; })
+      .addManualEntry({
+        name: document.getElementById('name').value,
+        date: document.getElementById('date').value,
+        checkIn: document.getElementById('checkIn').value,
+        checkOut: document.getElementById('checkOut').value,
+        note: document.getElementById('note').value
+      });
+  }
+</script>`;
+  SpreadsheetApp.getUi().showModalDialog(HtmlService.createHtmlOutput(html).setWidth(360).setHeight(480), "Add manual entry");
+}
+
+function addManualEntry(form) {
+  const name = String(form.name || "").trim();
+  const dateKey = String(form.date || "").trim();
+  const checkIn = parseTimeText_(form.checkIn);
+  const checkOut = parseTimeText_(form.checkOut);
+  const note = String(form.note || "").trim();
+
+  if (!name) throw new Error("Worker chuno.");
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(dateKey)) throw new Error("Date chuno.");
+  if (!checkIn && !checkOut) throw new Error("Check In ya Check Out ka time daalo (ya dono).");
+  if (checkIn && checkOut && checkOut <= checkIn) throw new Error("Check Out, Check In ke baad hona chahiye.");
+
+  const spreadsheet = SpreadsheetApp.getActiveSpreadsheet();
+  withLock_(() => {
+    const log = readLog_(spreadsheet);
+    const exists = (action, time) =>
+      log.entries.some((e) => normalizeName_(e.name) === normalizeName_(name) && e.dateKey === dateKey && e.action === action && e.time === time);
+    if (checkIn && exists("Check In", checkIn)) throw new Error("Ye Check In pehle se sheet mein hai.");
+    if (checkOut && exists("Check Out", checkOut)) throw new Error("Ye Check Out pehle se sheet mein hai.");
+
+    const noteText = note ? `${MANUAL_ENTRY_NOTE} - ${note}` : MANUAL_ENTRY_NOTE;
+    if (checkIn) insertLogEntry_(spreadsheet, { dateKey, time: checkIn, action: "Check In", name, notes: noteText, timezone: SETTINGS.TIMEZONE });
+    if (checkOut) insertLogEntry_(spreadsheet, { dateKey, time: checkOut, action: "Check Out", name, notes: noteText, timezone: SETTINGS.TIMEZONE });
+    SpreadsheetApp.flush();
+    highlightTimeLog_(spreadsheet);
+    rebuildWorkerSheet_(spreadsheet, name);
+  });
+  return `✅ Saved: ${name}, ${displayDate_(dateKey)}. Aur entry daal sakte ho ya window band kar do.`;
+}
+
+// =====================================================================
+// Daily summary email (every morning, only if someone worked)
+// =====================================================================
+
+function sendDailyWorkSummary() {
+  const yesterday = new Date();
+  yesterday.setDate(yesterday.getDate() - 1);
+  sendWorkSummaryForDate_(Utilities.formatDate(yesterday, SETTINGS.TIMEZONE, "yyyy-MM-dd"));
+}
+
+function testDailySummary() {
+  sendWorkSummaryForDate_("2026-11-06");
+}
+
+function installDailySummaryTrigger() {
+  ScriptApp.getProjectTriggers().forEach((t) => {
+    if (t.getHandlerFunction() === "sendDailyWorkSummary") ScriptApp.deleteTrigger(t);
+  });
+  ScriptApp.newTrigger("sendDailyWorkSummary").timeBased().everyDays(1).atHour(9).inTimezone(SETTINGS.TIMEZONE).create();
+}
+
+function sendWorkSummaryForDate_(dateKey) {
+  const spreadsheet = SpreadsheetApp.getActiveSpreadsheet();
+  const log = readLog_(spreadsheet);
+  const { days } = analyse_(log.entries);
+  const list = Object.keys(days)
+    .map((key) => days[key])
+    .filter((day) => day.dateKey === dateKey)
+    .sort((a, b) => (a.name < b.name ? -1 : 1));
+  if (!list.length) return; // nobody worked: no email
+
+  const totalPayable = round2_(list.reduce((sum, d) => sum + (Number(d.payable) || 0), 0));
+  const problems = list.filter((d) => d.hasProblem).length;
+  const dayLabel = longDate_(dateKey);
+
+  const cards = list
+    .map((d) => {
+      const bad = d.hasProblem;
+      const fix = bad
+        ? `<div style="margin-top:8px;padding:8px;border-radius:6px;background:#fdecea;color:#b71c1c;font-weight:bold;">${escapeHtml_(d.status)} — please fix it with ⏱ Worker Hours → Add manual entry.</div>`
+        : "";
+      const extra = [d.jobs, d.notes].filter(Boolean).join(" • ");
+      return `
+      <div style="border:1px solid #dfe3ea;border-left:5px solid ${bad ? "#d93025" : "#0b4ea2"};border-radius:8px;padding:12px 14px;margin:10px 0;background:#fff;">
+        <div style="font-size:16px;font-weight:bold;">👷 ${escapeHtml_(d.name)}</div>
+        <div style="margin-top:6px;">🟢 In: <b>${d.firstIn ? displayTime_(d.firstIn) : "—"}</b> &nbsp; 🔴 Out: <b>${d.lastOut ? displayTime_(d.lastOut) : "—"}</b></div>
+        <div style="margin-top:4px;">⏱ ${d.workHours === "" ? "—" : d.workHours} hrs worked • Break ${d.breakHours || 0} • <b>${d.payable === "" ? "—" : d.payable} payable hrs</b></div>
+        <div style="margin-top:4px;">${escapeHtml_(d.status)}</div>
+        ${extra ? `<div style="margin-top:4px;color:#555;">📝 ${escapeHtml_(extra)}</div>` : ""}
+        ${fix}
+      </div>`;
+    })
+    .join("");
+
+  const headline =
+    `${list.length} worker${list.length > 1 ? "s" : ""} worked • ${totalPayable} payable hours total` +
+    (problems ? ` • ⚠️ ${problems} to fix` : "");
+  const html = `
+    <div style="font-family:Arial,sans-serif;max-width:560px;margin:auto;background:#f6f8fb;padding:16px;border-radius:10px;">
+      <div style="font-size:20px;font-weight:bold;color:#0b4ea2;">Good morning Fateh! ☀️</div>
+      <div style="margin-top:4px;color:#333;">Here's the work summary for <b>${dayLabel}</b>:</div>
+      <div style="margin-top:10px;padding:10px;background:#e8f0fe;border-radius:8px;font-weight:bold;">📊 ${headline}</div>
+      ${cards}
+      <div style="margin-top:12px;color:#888;font-size:12px;">Sent automatically from Fateh Worker Hours.</div>
+    </div>`;
+
+  MailApp.sendEmail({
+    to: SUMMARY_EMAIL,
+    subject: `Work Summary – ${dayLabel}${problems ? " ⚠️" : ""}`,
+    htmlBody: html,
   });
 }
 
-function clearAutoClosedLogFormatting_(sheet) {
-  const lastRow = sheet.getLastRow();
-  if (lastRow < 2) return;
+// =====================================================================
+// Helpers
+// =====================================================================
 
-  const range = sheet.getRange(2, 1, lastRow - 1, 14);
-  const backgrounds = range.getBackgrounds();
-  const notes = range.getNotes();
-
-  backgrounds.forEach((row, rowIndex) => {
-    row.forEach((background, columnIndex) => {
-      if (String(background || "").trim().toLowerCase() === AUTO_CLOSED_BACKGROUND) {
-        sheet.getRange(rowIndex + 2, columnIndex + 1).setBackground(null);
-      }
-    });
-
-    if (notes[rowIndex][3] === AUTO_CLOSED_NOTE) {
-      sheet.getRange(rowIndex + 2, 4).setNote("");
-    }
-  });
-}
-
-function isPlainLogRowBackground_(backgrounds) {
-  return backgrounds.every((background) => {
-    const color = String(background || "").trim().toLowerCase();
-    return !color || color === "#ffffff" || color === AUTO_CLOSED_BACKGROUND;
-  });
-}
-
-function formatWorkerSheet_(sheet) {
-  const lastRow = Math.max(sheet.getLastRow(), 3);
-  sheet.getRange("A:B").setNumberFormat("@");
-  sheet.getRange("K:M").setNumberFormat("@");
-  sheet.getRange(3, 1, lastRow - 2, 1).setNumberFormat("@");
-}
-
-function writeWorkerHeaders_(sheet) {
-  sheet.getRange(1, 1).setValue("Time Entries");
-  sheet.getRange(1, 11).setValue("Daily Summary");
-  sheet.getRange(2, 1, 1, 9).setValues([[
-    "Date",
-    "Time",
-    "Action",
-    "Job",
-    "Notes",
-    "Latitude",
-    "Longitude",
-    "Accuracy Meters",
-    "Map Link",
-  ]]);
-  sheet.getRange(2, 11, 1, 11).setValues([[
-    "Date",
-    "First Check In",
-    "Last Check Out",
-    "Work Hours",
-    "Break",
-    "Payable Hours",
-    "Pay Rate",
-    "Pay Amount",
-    "Status",
-    "Jobs",
-    "Notes",
-  ]]);
-  sheet.getRange(1, 1, 2, 21).setFontWeight("bold");
-}
-
-function captureWorkerAnnotations_(sheet, workerName) {
-  const annotations = { cells: {}, summaryValues: {} };
-  const lastRow = sheet.getLastRow();
-  if (lastRow < 3) return annotations;
-
-  const range = sheet.getRange(3, 1, lastRow - 2, 22);
-  const values = range.getDisplayValues();
-  const notes = range.getNotes();
-  const backgrounds = range.getBackgrounds();
-  const headers = sheet.getRange(2, 1, 1, 22).getDisplayValues()[0];
-  const payRateIndex = headers.indexOf("Pay Rate");
-  const notesIndex = headers.indexOf("Notes", 10) !== -1 ? headers.indexOf("Notes", 10) : headers.indexOf("Pay Notes");
-
-  values.forEach((row, rowIndex) => {
-    const entryKey = getEntryAnnotationKey_(workerName, row);
-    if (entryKey) captureRowAnnotations_(annotations.cells, entryKey, row, notes[rowIndex], backgrounds[rowIndex], 1, 9);
-
-    const summaryKey = getSummaryAnnotationKey_(workerName, getIsoDateFromDisplayDate_(row[10]));
-    if (summaryKey) {
-      captureRowAnnotations_(annotations.cells, summaryKey, row, notes[rowIndex], backgrounds[rowIndex], 11, 21);
-      annotations.summaryValues[summaryKey] = {
-        payRate: payRateIndex === -1 ? "" : String(row[payRateIndex] || "").trim(),
-        notes: notesIndex === -1 ? "" : String(row[notesIndex] || "").trim(),
-      };
-    }
-  });
-
-  return annotations;
-}
-
-function captureRowAnnotations_(annotations, key, values, notes, backgrounds, startColumn, endColumn) {
-  for (let column = startColumn; column <= endColumn; column += 1) {
-    const index = column - 1;
-    const note = String(notes[index] || "").trim();
-    const background = getPreservedBackground_(backgrounds[index]);
-    if (!note && !background) continue;
-    if (!annotations[key]) annotations[key] = {};
-    annotations[key][column] = { note, background };
+function withLock_(fn) {
+  const lock = LockService.getDocumentLock();
+  if (!lock.tryLock(30000)) throw new Error("Sheet abhi busy hai, 1 minute baad dobara try karo.");
+  try {
+    return fn();
+  } finally {
+    lock.releaseLock();
   }
 }
 
-function applyWorkerAnnotations_(sheet, workerName, annotations) {
-  const lastRow = sheet.getLastRow();
-  if (lastRow < 3) return;
-
-  const values = sheet.getRange(3, 1, lastRow - 2, 21).getDisplayValues();
-  values.forEach((row, rowIndex) => {
-    const rowNumber = rowIndex + 3;
-    applyRowAnnotations_(sheet, rowNumber, annotations.cells[getEntryAnnotationKey_(workerName, row)]);
-
-    const summaryKey = getSummaryAnnotationKey_(workerName, getIsoDateFromDisplayDate_(row[10]));
-    applyRowAnnotations_(sheet, rowNumber, annotations.cells[summaryKey]);
+function getLogColumns_(sheet) {
+  const width = Math.max(sheet.getLastColumn(), 14);
+  const headers = sheet.getRange(1, 1, 1, width).getDisplayValues()[0].map((h) => String(h || "").trim().toLowerCase());
+  const find = (name) => {
+    const idx = headers.findIndex((h) => h === name || h.indexOf(`${name} `) === 0);
+    return idx === -1 ? 0 : idx + 1;
+  };
+  const cols = {
+    timestamp: find("timestamp"),
+    date: find("date"),
+    time: find("time"),
+    action: find("action"),
+    name: find("name"),
+    job: find("job"),
+    notes: find("notes"),
+    latitude: find("latitude"),
+    longitude: find("longitude"),
+    accuracy: find("accuracy meters"),
+    mapLink: find("map link"),
+    localTime: find("worker local time"),
+    timezone: find("worker timezone"),
+    device: find("device"),
+  };
+  ["date", "time", "action", "name"].forEach((key) => {
+    if (!cols[key]) throw new Error(`Time Log is missing the "${key}" column header.`);
   });
+  return cols;
 }
 
-function applyRowAnnotations_(sheet, rowNumber, annotations) {
-  if (!annotations) return;
-
-  Object.keys(annotations).forEach((column) => {
-    const annotation = annotations[column];
-    const range = sheet.getRange(rowNumber, Number(column));
-    if (annotation.note) range.setNote(annotation.note);
-    if (annotation.background) range.setBackground(annotation.background);
+// Number of columns that have a header (A..W today).
+function getLogWidth_(sheet) {
+  const lastCol = Math.max(sheet.getLastColumn(), 14);
+  const headers = sheet.getRange(1, 1, 1, lastCol).getDisplayValues()[0];
+  let width = 14;
+  headers.forEach((h, i) => {
+    if (String(h || "").trim()) width = Math.max(width, i + 1);
   });
+  return width;
 }
 
-function getEntryAnnotationKey_(workerName, row) {
-  const date = String(row[0] || "").trim();
-  const time = String(row[1] || "").trim();
-  const action = String(row[2] || "").trim();
-  if (!date || !time || !action) return "";
-  return `${normalizeName_(workerName)}|entry|${getIsoDateFromDisplayDate_(date)}|${time}|${action}`;
-}
-
-function getSummaryAnnotationKey_(workerName, workDate) {
-  return workDate ? `${normalizeName_(workerName)}|summary|${workDate}` : "";
-}
-
-function getPreservedBackground_(background) {
-  const color = String(background || "").trim().toLowerCase();
-  if (!color || color === "#ffffff" || color === AUTO_CLOSED_BACKGROUND) return "";
-  return background;
-}
-
-function applyAutoClosedFormatting_(sheet) {
-  const lastRow = sheet.getLastRow();
-  if (lastRow < 3) return;
-
-  const statusValues = sheet.getRange(3, 19, lastRow - 2, 1).getDisplayValues();
-  statusValues.forEach((row, index) => {
-    if (String(row[0] || "").trim() !== "Auto Closed") return;
-
-    const rowNumber = index + 3;
-    sheet.getRange(rowNumber, 11, 1, 11).setBackground(AUTO_CLOSED_BACKGROUND);
-    sheet.getRange(rowNumber, 19).setNote(AUTO_CLOSED_NOTE);
-  });
-}
-
-function calculateBreakHours_(workHours) {
-  return workHours > 5 ? 0.5 : 0;
-}
-
-function parseLogDateTime_(dateText, timeText) {
-  const date = parseDisplayDate_(dateText);
-  if (!date || !timeText) return null;
-
-  const parsed = new Date(`${dateText} ${timeText}`);
-  if (!Number.isNaN(parsed.getTime())) return parsed;
-
-  const match = String(timeText).trim().match(/^(\d{1,2}):(\d{2})(?::(\d{2}))?\s*(AM|PM)?$/i);
-  if (!match) return null;
-
-  let hours = Number(match[1]);
-  const minutes = Number(match[2]);
-  const seconds = Number(match[3] || 0);
-  const meridiem = String(match[4] || "").toUpperCase();
-  if (meridiem === "PM" && hours < 12) hours += 12;
-  if (meridiem === "AM" && hours === 12) hours = 0;
-
-  date.setHours(hours, minutes, seconds, 0);
-  return date;
-}
-
-function getWorkDateEnd_(dateKey) {
-  const parts = String(dateKey || "").split("-").map(Number);
-  return new Date(parts[0], parts[1] - 1, parts[2], 23, 59, 0);
-}
-
-function shouldAutoCloseWorkDate_(dateKey) {
-  return String(dateKey || "") < getIsoDateFromTimestamp_(new Date());
-}
-
-function getIsoDateFromDisplayDate_(dateText) {
-  const date = parseDisplayDate_(dateText);
-  return date ? Utilities.formatDate(date, SETTINGS.TIMEZONE, "yyyy-MM-dd") : "";
-}
-
-function deleteManualAdjustmentsSheet_(spreadsheet) {
-  const sheet = spreadsheet.getSheetByName("Manual Adjustments");
-  if (sheet) {
-    spreadsheet.deleteSheet(sheet);
+// "yyyy-MM-dd" from a date cell (real date or text like "Fri Nov 6 2026").
+function parseDateKey_(value, displayText) {
+  const text = String(displayText || "").trim();
+  let m = text.match(/\b(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\.?\s+(\d{1,2}),?\s+(\d{4})\b/i);
+  if (m) return makeKey_(Number(m[3]), MONTHS[m[1].toLowerCase()], Number(m[2]));
+  m = text.match(/^(\d{4})-(\d{1,2})-(\d{1,2})/);
+  if (m) return makeKey_(Number(m[1]), Number(m[2]), Number(m[3]));
+  m = text.match(/^(\d{1,2})\/(\d{1,2})\/(\d{4})/);
+  if (m) return makeKey_(Number(m[3]), Number(m[1]), Number(m[2]));
+  if (value instanceof Date && !isNaN(value.getTime()) && value.getFullYear() > 2000) {
+    return Utilities.formatDate(value, SETTINGS.TIMEZONE, "yyyy-MM-dd");
   }
+  return "";
+}
+
+function makeKey_(y, mo, d) {
+  if (!y || !mo || !d || mo > 12 || d > 31) return "";
+  return `${y}-${String(mo).padStart(2, "0")}-${String(d).padStart(2, "0")}`;
+}
+
+// "HH:mm:ss" from text like "9:33:08", "09:33", "9:33 PM", "21:00:00".
+function parseTimeText_(value) {
+  const m = String(value || "").trim().match(/^(\d{1,2}):(\d{2})(?::(\d{2}))?\s*(am|pm)?$/i);
+  if (!m) return "";
+  let h = Number(m[1]);
+  const ampm = String(m[4] || "").toLowerCase();
+  if (ampm === "pm" && h < 12) h += 12;
+  if (ampm === "am" && h === 12) h = 0;
+  if (h > 23 || Number(m[2]) > 59) return "";
+  return `${String(h).padStart(2, "0")}:${m[2]}:${String(Number(m[3] || 0)).padStart(2, "0")}`;
+}
+
+function minutesOf_(time) {
+  const p = time.split(":").map(Number);
+  return p[0] * 60 + p[1] + (p[2] || 0) / 60;
+}
+
+function dateFromKey_(key) {
+  const p = key.split("-").map(Number);
+  return new Date(p[0], p[1] - 1, p[2]);
+}
+
+function weekStartKey_(dateKey) {
+  const d = dateFromKey_(dateKey);
+  d.setDate(d.getDate() - ((d.getDay() + 6) % 7));
+  return makeKey_(d.getFullYear(), d.getMonth() + 1, d.getDate());
+}
+
+function weekLabel_(weekKey) {
+  const start = dateFromKey_(weekKey);
+  const end = dateFromKey_(weekKey);
+  end.setDate(end.getDate() + 6);
+  return `${MONTH_NAMES[start.getMonth()]} ${start.getDate()} – ${MONTH_NAMES[end.getMonth()]} ${end.getDate()}`;
+}
+
+function displayDate_(dateKey) {
+  const d = dateFromKey_(dateKey);
+  return `${DAY_NAMES[d.getDay()]} ${MONTH_NAMES[d.getMonth()]} ${d.getDate()} ${d.getFullYear()}`;
+}
+
+function longDate_(dateKey) {
+  const d = dateFromKey_(dateKey);
+  const long = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"][d.getDay()];
+  return `${long}, ${MONTH_NAMES[d.getMonth()]} ${d.getDate()} ${d.getFullYear()}`;
+}
+
+function displayTime_(time) {
+  const p = time.split(":").map(Number);
+  const h12 = p[0] % 12 === 0 ? 12 : p[0] % 12;
+  return `${h12}:${String(p[1]).padStart(2, "0")} ${p[0] < 12 ? "AM" : "PM"}`;
+}
+
+function todayKey_() {
+  return Utilities.formatDate(new Date(), SETTINGS.TIMEZONE, "yyyy-MM-dd");
+}
+
+function round2_(n) {
+  return Math.round(n * 100) / 100;
+}
+
+function uniqueList_(items) {
+  return [...new Set(items)];
 }
 
 function getWorkerNames_(spreadsheet) {
-  const sheet = spreadsheet.getSheetByName(SETTINGS.WORKERS_SHEET);
-  const values = sheet.getDataRange().getValues();
-  const names = [];
-
-  for (let row = 1; row < values.length; row += 1) {
-    const workerName = String(values[row][0] || "").trim();
-    if (workerName) names.push(workerName);
-  }
-
-  return names;
+  const values = spreadsheet.getSheetByName(SETTINGS.WORKERS_SHEET).getDataRange().getValues();
+  return values.slice(1).map((row) => String(row[0] || "").trim()).filter(Boolean);
 }
 
 function getActiveWorkerNames_(spreadsheet) {
-  const sheet = spreadsheet.getSheetByName(SETTINGS.WORKERS_SHEET);
-  const values = sheet.getDataRange().getValues();
-  const names = [];
-
-  for (let row = 1; row < values.length; row += 1) {
-    const workerName = String(values[row][0] || "").trim();
-    if (workerName && isWorkerActive_(values[row][2])) names.push(workerName);
-  }
-
-  return names;
-}
-
-function backupWorkerSheets_(spreadsheet, workerNames) {
-  const backupStamp = Utilities.formatDate(new Date(), SETTINGS.TIMEZONE, "yyyyMMdd HHmmss");
-
-  workerNames.forEach((workerName) => {
-    const sheetName = getWorkerSheetName_(workerName);
-    if (isRepairProtectedSheet_(sheetName)) return;
-
-    const sheet = spreadsheet.getSheetByName(sheetName);
-    if (!sheet) return;
-
-    sheet.copyTo(spreadsheet).setName(getUniqueBackupSheetName_(spreadsheet, sheetName, backupStamp));
-  });
-}
-
-function getUniqueBackupSheetName_(spreadsheet, sheetName, backupStamp) {
-  const baseName = `${sheetName} Backup ${backupStamp}`.slice(0, 90);
-  let backupName = baseName;
-  let count = 2;
-
-  while (spreadsheet.getSheetByName(backupName)) {
-    backupName = `${baseName} ${count}`.slice(0, 99);
-    count += 1;
-  }
-
-  return backupName;
-}
-
-function isRepairProtectedSheet_(sheetName) {
-  return [
-    SETTINGS.WORKERS_SHEET,
-    SETTINGS.LOG_SHEET,
-    "Rishav Early Sheet",
-  ].indexOf(sheetName) !== -1 || /backup/i.test(sheetName);
-}
-
-function addWeeklyGapRows_(rows, dateIndex, width) {
-  const rowsWithGaps = [];
-
-  rows.forEach((row, index) => {
-    rowsWithGaps.push(row);
-
-    const date = parseDisplayDate_(row[dateIndex]);
-    const nextRow = rows[index + 1];
-    const nextDate = nextRow ? parseDisplayDate_(nextRow[dateIndex]) : null;
-    if (date && nextDate && getMondayWeekStart_(nextDate) > getMondayWeekStart_(date)) {
-      rowsWithGaps.push(new Array(width).fill(""));
-    }
-  });
-
-  return rowsWithGaps;
-}
-
-function parseDisplayDate_(dateText) {
-  if (!dateText) return null;
-  const date = new Date(dateText);
-  return Number.isNaN(date.getTime()) ? null : date;
-}
-
-function getMondayWeekStart_(date) {
-  const weekStart = new Date(date);
-  const daysSinceMonday = (weekStart.getDay() + 6) % 7;
-  weekStart.setDate(weekStart.getDate() - daysSinceMonday);
-  weekStart.setHours(0, 0, 0, 0);
-  return weekStart.getTime();
-}
-
-function getWorkerSheetName_(workerName) {
-  const cleaned = String(workerName || "Worker")
-    .replace(/[\[\]\*\?\/\\:]/g, "-")
-    .trim()
-    .slice(0, 90);
-  const sheetName = cleaned || "Worker";
-  const reservedNames = [SETTINGS.WORKERS_SHEET, SETTINGS.LOG_SHEET];
-  return reservedNames.indexOf(sheetName) === -1 ? sheetName : `${sheetName} Worker`;
-}
-
-function uniqueText_(items) {
-  return [...new Set(items)].join("; ");
+  const values = spreadsheet.getSheetByName(SETTINGS.WORKERS_SHEET).getDataRange().getValues();
+  return values
+    .slice(1)
+    .filter((row) => String(row[0] || "").trim() && isWorkerActive_(row[2]))
+    .map((row) => String(row[0]).trim());
 }
 
 function findWorker_(spreadsheet, name, pin) {
-  const sheet = spreadsheet.getSheetByName(SETTINGS.WORKERS_SHEET);
-  const values = sheet.getDataRange().getValues();
+  const values = spreadsheet.getSheetByName(SETTINGS.WORKERS_SHEET).getDataRange().getValues();
   const wantedName = normalizeName_(name);
-  const wantedPin = String(pin);
-
   for (let row = 1; row < values.length; row += 1) {
     const workerName = String(values[row][0] || "").trim();
     const workerPin = String(values[row][1] || "").trim();
-    const active = isWorkerActive_(values[row][2]);
-
     const nameMatches = !wantedName || normalizeName_(workerName) === wantedName;
-    if (nameMatches && workerPin === wantedPin) {
-      if (!active) {
-        return { name: workerName, blocked: true };
-      }
-      return { name: workerName };
+    if (workerName && nameMatches && workerPin === String(pin)) {
+      return isWorkerActive_(values[row][2]) ? { name: workerName } : { name: workerName, blocked: true };
     }
   }
-
   return null;
 }
 
@@ -727,45 +1208,17 @@ function isWorkerActive_(value) {
   return String(value).trim().toUpperCase() !== "FALSE";
 }
 
-function getWorkerStatus_(spreadsheet, workerName) {
-  const sheet = spreadsheet.getSheetByName(SETTINGS.LOG_SHEET);
-  const values = sheet.getDataRange().getValues();
-  const displayValues = sheet.getDataRange().getDisplayValues();
-  const targetName = normalizeName_(workerName);
-
-  for (let row = values.length - 1; row >= 1; row -= 1) {
-    const name = String(values[row][4] || "").trim();
-    if (normalizeName_(name) === targetName) {
-      const lastAction = String(values[row][3] || "").trim();
-      const lastTimestamp = parseLogDateTime_(displayValues[row][1], displayValues[row][2]);
-      const lastWorkDate = getIsoDateFromDisplayDate_(displayValues[row][1]);
-      if (lastAction === "Check In" && lastWorkDate && shouldAutoCloseWorkDate_(lastWorkDate)) {
-        return {
-          lastAction: "Check Out",
-          lastTimestamp,
-          autoClosed: true,
-        };
-      }
-
-      return {
-        lastAction,
-        lastTimestamp,
-      };
-    }
-  }
-
-  return {
-    lastAction: "",
-    lastTimestamp: null,
-  };
-}
-
-function getIsoDateFromTimestamp_(timestamp) {
-  return Utilities.formatDate(timestamp, SETTINGS.TIMEZONE, "yyyy-MM-dd");
+function getWorkerSheetName_(workerName) {
+  const cleaned = String(workerName || "Worker").replace(/[\[\]\*\?\/\\:]/g, "-").trim().slice(0, 90) || "Worker";
+  return [SETTINGS.WORKERS_SHEET, SETTINGS.LOG_SHEET].indexOf(cleaned) === -1 ? cleaned : `${cleaned} Worker`;
 }
 
 function normalizeName_(name) {
   return String(name || "").trim().replace(/\s+/g, " ").toLowerCase();
+}
+
+function escapeHtml_(text) {
+  return String(text || "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
 }
 
 function sanitizeCallback_(callback) {
@@ -773,9 +1226,5 @@ function sanitizeCallback_(callback) {
 }
 
 function fail_(message, nextAction) {
-  return {
-    ok: false,
-    message,
-    nextAction: nextAction || "",
-  };
+  return { ok: false, message, nextAction: nextAction || "" };
 }

@@ -10,6 +10,9 @@ const workerNameInput = document.querySelector("#workerName");
 const workerPinInput = document.querySelector("#workerPin");
 const actions = document.querySelector(".actions");
 
+const STATUS_TIMEOUT_MS = 15000;
+const SAVE_TIMEOUT_MS = 40000;
+
 let currentPosition = null;
 let pendingAction = "CHECK_IN";
 let allowedAction = null;
@@ -90,11 +93,18 @@ async function checkWorkerStatus() {
     return;
   }
 
+  setMessage("Checking PIN...");
   try {
-    const response = await jsonpRequest(scriptUrl, {
-      action: "CHECK_STATUS",
-      pin,
-    });
+    let response;
+    try {
+      response = await jsonpRequest(scriptUrl, { action: "CHECK_STATUS", pin }, STATUS_TIMEOUT_MS);
+    } catch {
+      // One quick retry: the first call after a quiet period can be slow.
+      response = await jsonpRequest(scriptUrl, { action: "CHECK_STATUS", pin }, STATUS_TIMEOUT_MS);
+    }
+    if (workerPinInput.value.trim() !== pin) {
+      return; // PIN changed while we were waiting
+    }
 
     if (!response || response.ok !== true) {
       allowedAction = null;
@@ -116,10 +126,12 @@ async function checkWorkerStatus() {
     setMessage(`${response.name}: ${response.message}`, "");
   } catch {
     allowedAction = null;
+    updateActionButtons();
+    setMessage("Could not reach the sheet. Check your internet and type the PIN again.", "bad");
   }
 }
 
-function requestLocation() {
+function requestLocation(quiet = false) {
   clearTimeout(locationTimer);
   if (!navigator.geolocation) {
     locationStatus.textContent = "Location is not supported on this device";
@@ -131,7 +143,7 @@ function requestLocation() {
   locationTimer = setTimeout(() => {
     if (!currentPosition) {
       locationStatus.textContent = "Location unavailable, continue without GPS";
-      setMessage("GPS did not respond. You can still submit without location.");
+      if (!quiet) setMessage("GPS did not respond. You can still submit without location.");
     }
   }, 8000);
 
@@ -150,7 +162,7 @@ function requestLocation() {
           ? "Location permission was denied"
           : "Could not get current location";
       locationStatus.textContent = reason;
-      setMessage("GPS is not available right now. You can continue without location.");
+      if (!quiet) setMessage("GPS is not available right now. You can continue without location.");
     },
     {
       enableHighAccuracy: true,
@@ -160,14 +172,22 @@ function requestLocation() {
   );
 }
 
-function jsonpRequest(url, params) {
+function jsonpRequest(url, params, timeoutMs = SAVE_TIMEOUT_MS) {
   return new Promise((resolve, reject) => {
     const callbackName = `fatehTime_${Date.now()}_${Math.random().toString(16).slice(2)}`;
     const script = document.createElement("script");
     const searchParams = new URLSearchParams({
       ...params,
       callback: callbackName,
+      _: String(Date.now()),
     });
+
+    const timer = setTimeout(() => {
+      cleanup();
+      // Keep a no-op so a late reply does not throw an error in the page.
+      window[callbackName] = () => delete window[callbackName];
+      reject(new Error("TIMEOUT"));
+    }, timeoutMs);
 
     window[callbackName] = (response) => {
       cleanup();
@@ -175,6 +195,7 @@ function jsonpRequest(url, params) {
     };
 
     function cleanup() {
+      clearTimeout(timer);
       script.remove();
       delete window[callbackName];
     }
@@ -214,6 +235,9 @@ async function submitTime(action) {
 
   setBusy(true);
   setMessage(action === "CHECK_IN" ? "Saving check in..." : "Saving check out...");
+  const slowTimer = setTimeout(() => {
+    setMessage("Still saving, please keep this page open...");
+  }, 8000);
 
   try {
     const response = await jsonpRequest(scriptUrl, {
@@ -243,12 +267,38 @@ async function submitTime(action) {
     setNextAction(response.nextAction);
     form.querySelector("#jobName").value = "";
     form.querySelector("#notes").value = "";
-    requestLocation();
+    requestLocation(true);
   } catch (error) {
+    if (error.message === "TIMEOUT" || error.message === "Could not reach Google Sheet script.") {
+      // The entry may still have been saved. Ask the sheet before letting them tap again,
+      // so a slow connection does not create a double entry.
+      setMessage("Connection was slow. Checking if it was saved...", "bad");
+      clearTimeout(slowTimer);
+      setBusy(false);
+      await checkWorkerStatus();
+      const saved = allowedAction && allowedAction !== action;
+      setMessage(
+        saved
+          ? `${workerNameInput.value}: it was saved ✔`
+          : "Not saved yet. Please tap the button again.",
+        saved ? "good" : "bad",
+      );
+      return;
+    }
     setMessage(error.message || "Something went wrong. Try again.", "bad");
   } finally {
+    clearTimeout(slowTimer);
     setBusy(false);
   }
+}
+
+// Wake the Google script up when the page opens so the first PIN check is faster.
+function warmUpScript() {
+  const scriptUrl = (config.scriptUrl || "").trim();
+  if (!scriptUrl) {
+    return;
+  }
+  jsonpRequest(scriptUrl, { action: "PING" }, STATUS_TIMEOUT_MS).catch(() => {});
 }
 
 actionButtons.forEach((button) => {
@@ -265,9 +315,10 @@ form.addEventListener("submit", (event) => {
   submitTime(pendingAction);
 });
 
-refreshLocation.addEventListener("click", requestLocation);
+refreshLocation.addEventListener("click", () => requestLocation());
 workerPinInput.addEventListener("input", queueStatusCheck);
 
 updateClock();
 setInterval(updateClock, 1000);
 requestLocation();
+warmUpScript();
