@@ -1,5 +1,8 @@
 # Fateh Time Check-In
 
+> Since Dec 24 2026 the page sends check ins to the website (`apiUrl` in `config.js`), which writes them to the new worker hours sheet.
+> To go back to the old sheet and its Apps Script: set `apiUrl: ""` in `config.js` and raise `config.js?v=` in `index.html`. The Apps Script steps below are for the old sheet.
+
 A simple mobile-friendly worker check-in/check-out page for Fateh Plumbing & Electric. It can be published as a public GitHub Pages site while keeping worker PINs inside Google Sheets / Apps Script.
 
 ## What Workers Do
