@@ -82,7 +82,7 @@ function queueStatusCheck() {
 }
 
 async function checkWorkerStatus() {
-  const scriptUrl = (config.scriptUrl || "").trim();
+  const scriptUrl = (config.apiUrl || config.scriptUrl || "").trim();
   const pin = workerPinInput.value.trim();
 
   if (!scriptUrl || !pin) {
@@ -97,10 +97,10 @@ async function checkWorkerStatus() {
   try {
     let response;
     try {
-      response = await jsonpRequest(scriptUrl, { action: "CHECK_STATUS", pin }, STATUS_TIMEOUT_MS);
+      response = await sendRequest(scriptUrl, { action: "CHECK_STATUS", pin }, STATUS_TIMEOUT_MS);
     } catch {
       // One quick retry: the first call after a quiet period can be slow.
-      response = await jsonpRequest(scriptUrl, { action: "CHECK_STATUS", pin }, STATUS_TIMEOUT_MS);
+      response = await sendRequest(scriptUrl, { action: "CHECK_STATUS", pin }, STATUS_TIMEOUT_MS);
     }
     if (workerPinInput.value.trim() !== pin) {
       return; // PIN changed while we were waiting
@@ -172,6 +172,26 @@ function requestLocation(quiet = false) {
   );
 }
 
+// The website (apiUrl) answers a normal POST, so the PIN is never part of a web address.
+// The old Google Apps Script (scriptUrl) only works with a script tag.
+function sendRequest(url, params, timeoutMs = SAVE_TIMEOUT_MS) {
+  return config.apiUrl ? postRequest(url, params, timeoutMs) : jsonpRequest(url, params, timeoutMs);
+}
+
+async function postRequest(url, params, timeoutMs) {
+  const abort = new AbortController();
+  const timer = setTimeout(() => abort.abort(), timeoutMs);
+  try {
+    const reply = await fetch(url, { method: "POST", body: new URLSearchParams(params), signal: abort.signal, cache: "no-store" });
+    return await reply.json();
+  } catch {
+    // Same message as a slow connection: the page then asks the sheet if the entry was saved
+    throw new Error("TIMEOUT");
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 function jsonpRequest(url, params, timeoutMs = SAVE_TIMEOUT_MS) {
   return new Promise((resolve, reject) => {
     const callbackName = `fatehTime_${Date.now()}_${Math.random().toString(16).slice(2)}`;
@@ -219,7 +239,7 @@ async function submitTime(action) {
     return;
   }
 
-  const scriptUrl = (config.scriptUrl || "").trim();
+  const scriptUrl = (config.apiUrl || config.scriptUrl || "").trim();
   if (!scriptUrl) {
     setMessage("Add your Google Apps Script Web App URL in config.js first.", "bad");
     return;
@@ -240,7 +260,7 @@ async function submitTime(action) {
   }, 8000);
 
   try {
-    const response = await jsonpRequest(scriptUrl, {
+    const response = await sendRequest(scriptUrl, {
       action,
       pin: String(formData.get("pin") || "").trim(),
       name: String(formData.get("name") || "").trim(),
@@ -294,11 +314,11 @@ async function submitTime(action) {
 
 // Wake the Google script up when the page opens so the first PIN check is faster.
 function warmUpScript() {
-  const scriptUrl = (config.scriptUrl || "").trim();
+  const scriptUrl = (config.apiUrl || config.scriptUrl || "").trim();
   if (!scriptUrl) {
     return;
   }
-  jsonpRequest(scriptUrl, { action: "PING" }, STATUS_TIMEOUT_MS).catch(() => {});
+  sendRequest(scriptUrl, { action: "PING" }, STATUS_TIMEOUT_MS).catch(() => {});
 }
 
 actionButtons.forEach((button) => {
