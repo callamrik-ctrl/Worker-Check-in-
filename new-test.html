@@ -81,5 +81,10 @@
 
     <script src="config-new.js?v=1"></script>
    <script src="app.js?v=13"></script>
+    <script>
+      // Connection test only: asks without a PIN and shows the answer
+      setTimeout(() => sendRequest(config.apiUrl, { action: "CHECK_STATUS", pin: "" }, 15000)
+        .then((r) => setMessage("Connection OK: " + r.message), (e) => setMessage("NO CONNECTION: " + e.message, "bad")), 3000);
+    </script>
   </body>
 </html>
